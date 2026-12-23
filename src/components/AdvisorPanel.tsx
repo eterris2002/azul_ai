@@ -11,6 +11,7 @@ interface AdvisorPanelProps {
   currentPlayer: number;
   humanPlayer: number;
   onApplyMove: (move: Move) => void;
+  onHoverMove: (move: Move | null) => void;
   onRequestAnalysis: () => void;
 }
 
@@ -34,6 +35,7 @@ export function AdvisorPanel({
   currentPlayer,
   humanPlayer,
   onApplyMove,
+  onHoverMove,
   onRequestAnalysis,
 }: AdvisorPanelProps) {
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
@@ -90,6 +92,8 @@ export function AdvisorPanel({
               <div
                 key={idx}
                 className={`advisor-card ${idx === 0 ? 'advisor-card-best' : ''}`}
+                onMouseEnter={() => onHoverMove(item.move)}
+                onMouseLeave={() => onHoverMove(null)}
               >
                 <div className="advisor-card-main">
                   <span className="advisor-rank">#{idx + 1}</span>
@@ -122,7 +126,10 @@ export function AdvisorPanel({
                     <button
                       type="button"
                       className="btn-apply"
-                      onClick={() => onApplyMove(item.move)}
+                      onClick={() => {
+                        onHoverMove(null);
+                        onApplyMove(item.move);
+                      }}
                     >
                       Play
                     </button>

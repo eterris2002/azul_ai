@@ -904,3 +904,225 @@
 .pv-step strong {
   color: #1b3b64;
 }
+
+/* Live End-Game Bonus Strip */
+.projected-badge {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #a7f3d0;
+  font-variant-numeric: tabular-nums;
+}
+
+.bonus-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background: rgba(12, 26, 46, 0.36);
+  border-radius: 6px;
+  font-size: 0.74rem;
+  color: #dce6f2;
+  font-variant-numeric: tabular-nums;
+}
+
+.bonus-item strong,
+.bonus-total strong {
+  color: #fbe09c;
+}
+
+/* Placement & Floor Overflow Previews */
+.slot-preview {
+  opacity: 0.58;
+  transform: scale(0.95);
+  box-shadow: 0 0 0 2px rgba(27, 59, 100, 0.55);
+}
+
+.floor-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.floor-penalty-preview {
+  background: #fee2e2;
+  color: #991b1b;
+  border-color: #dc2626;
+}
+
+.overflow-warning {
+  text-align: center;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #991b1b;
+  background: #fee2e2;
+  border: 1px solid #fca5a5;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+/* Advisor Hover-to-Highlight */
+.factory-advisor-highlight {
+  box-shadow:
+    0 0 0 3px #1b3b64,
+    0 0 0 6px #d9822b;
+}
+
+.center-advisor-highlight {
+  border-color: #d9822b;
+  box-shadow: 0 0 0 2px rgba(217, 130, 43, 0.45);
+}
+
+.tile-advisor-highlight {
+  transform: translateY(-3px) scale(1.08);
+  box-shadow:
+    0 0 0 3px #ffffff,
+    0 0 0 5px #d9822b,
+    0 6px 10px rgba(27, 59, 100, 0.35);
+}
+
+.row-advisor-highlight {
+  border-color: #d9822b;
+  background: rgba(217, 130, 43, 0.22);
+}
+
+.floor-advisor-highlight {
+  border-color: #d9822b;
+  background: rgba(217, 130, 43, 0.22);
+}
+
+/* Round-End Scoring Recap Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 28, 46, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 100;
+}
+
+.recap-modal {
+  width: 100%;
+  max-width: 680px;
+  background: #f8f3e7;
+  border: 3px solid #1b3b64;
+  border-radius: 12px;
+  padding: 18px;
+  box-shadow: 0 16px 36px rgba(15, 28, 46, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recap-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #d5c5a7;
+}
+
+.recap-header h2 {
+  margin: 0;
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: 1.2rem;
+  color: #1b3b64;
+}
+
+.recap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.recap-card {
+  background: #fdf9f0;
+  border: 1.5px solid #cbb896;
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recap-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.recap-card-header h3 {
+  margin: 0;
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: 1rem;
+  color: #1b3b64;
+}
+
+.recap-score-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.recap-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recap-section-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6b5a42;
+}
+
+.recap-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.recap-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+
+.recap-swatch {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.recap-pts-pos {
+  margin-left: auto;
+  color: #166534;
+}
+
+.recap-pts-neg {
+  color: #991b1b;
+}
+
+.recap-floor-row {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px dashed #d5c5a7;
+  font-size: 0.84rem;
+}
