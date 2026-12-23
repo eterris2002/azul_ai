@@ -1,66 +1,118 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   COLOR_NAMES,
+  type ColorCounts,
   type GameState,
+  type Move,
   NUM_COLORS,
   type TileColor,
 } from './engine/types';
-import { totalInCounts } from './engine/state';
+import { createEmptyGameState, totalInCounts } from './engine/state';
 import {
   applyMove,
   calculateEndGameBonus,
   createGame,
   getGameResult,
   getLegalMoves,
+  refillFactories,
+  setFactoriesManually,
 } from './engine/rules';
 import type { AIDifficulty, SearchResult } from './ai/search';
 import { useAIWorker } from './ai/useAIWorker';
 import { Market, type SelectedSource } from './components/Market';
 import { PlayerBoard } from './components/PlayerBoard';
+import { FactorySetup } from './components/FactorySetup';
+import { AdvisorPanel } from './components/AdvisorPanel';
 import { TILE_VISUALS } from './components/tileStyles';
 import './App.css';
 
+type AppMode = 'play' | 'advisor';
 type PlayDifficulty = Exclude<AIDifficulty, 'advisor'>;
+
+const ADVISOR_STORAGE_KEY = 'azul-ai-advisor-history-v1';
 
 function randomSeed(): number {
   return Math.floor(Math.random() * 1_000_000) + 1;
 }
 
+function loadAdvisorHistory(): GameState[] {
+  try {
+    const raw = window.localStorage.getItem(ADVISOR_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as GameState[];
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].players) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore invalid storage
+  }
+  return [createEmptyGameState(2, randomSeed(), 0)];
+}
+
 export default function App() {
+  const [mode, setMode] = useState<AppMode>('play');
   const [difficulty, setDifficulty] = useState<PlayDifficulty>('medium');
   const [humanPlayer, setHumanPlayer] = useState<0 | 1>(0);
-  const [history, setHistory] = useState<GameState[]>(() => [
+
+  const [playHistory, setPlayHistory] = useState<GameState[]>(() => [
     createGame(2, randomSeed(), 0),
   ]);
+  const [advisorHistory, setAdvisorHistory] = useState<GameState[]>(() =>
+    loadAdvisorHistory()
+  );
+
   const [selected, setSelected] = useState<SelectedSource | null>(null);
   const [lastAIStats, setLastAIStats] = useState<SearchResult | null>(null);
+  const [advisorResult, setAdvisorResult] = useState<SearchResult | null>(null);
   const [statusLog, setStatusLog] = useState<string>(
     'Select a tile color from a factory or the center pool.'
   );
 
   const { runSearch, cancelSearch, isThinking } = useAIWorker();
 
+  const history = mode === 'play' ? playHistory : advisorHistory;
+  const setHistory = mode === 'play' ? setPlayHistory : setAdvisorHistory;
   const state = history[history.length - 1];
-  const aiPlayer = 1 - humanPlayer;
+
+  const oppPlayer = 1 - humanPlayer;
   const isHumanTurn =
     state.phase === 'DRAFTING' && state.currentPlayer === humanPlayer;
+  const canInteractMarket =
+    state.phase === 'DRAFTING' && (mode === 'advisor' || isHumanTurn);
+
+  // Persist advisor session automatically
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        ADVISOR_STORAGE_KEY,
+        JSON.stringify(advisorHistory)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [advisorHistory]);
 
   const legalMoves = useMemo(() => getLegalMoves(state), [state]);
 
   const legalTargetRows = useMemo(() => {
     const rows = new Set<number>();
-    if (!selected || !isHumanTurn) return rows;
+    if (!selected || !canInteractMarket) return rows;
     for (const m of legalMoves) {
       if (m.source === selected.source && m.color === selected.color) {
         rows.add(m.targetRow);
       }
     }
     return rows;
-  }, [legalMoves, selected, isHumanTurn]);
+  }, [legalMoves, selected, canInteractMarket]);
 
-  // Trigger AI move automatically in the Web Worker when it's the AI's turn
+  // Play vs AI: automatically execute AI turn in Web Worker
   useEffect(() => {
-    if (state.phase !== 'DRAFTING' || state.currentPlayer !== aiPlayer) {
+    if (
+      mode !== 'play' ||
+      state.phase !== 'DRAFTING' ||
+      state.currentPlayer !== oppPlayer
+    ) {
       return;
     }
 
@@ -77,11 +129,9 @@ export default function App() {
           setStatusLog(
             `AI (${difficulty}) took ${COLOR_NAMES[color]} from ${srcLabel} → ${dstLabel}`
           );
-          setHistory((prev) => [...prev, applyMove(state, res.bestMove)]);
+          setPlayHistory((prev) => [...prev, applyMove(state, res.bestMove)]);
         })
-        .catch(() => {
-          // Ignore cancelled searches
-        });
+        .catch(() => {});
     }, 220);
 
     return () => {
@@ -89,23 +139,71 @@ export default function App() {
       window.clearTimeout(timer);
       cancelSearch();
     };
-  }, [state, aiPlayer, difficulty, runSearch, cancelSearch]);
+  }, [mode, state, oppPlayer, difficulty, runSearch, cancelSearch]);
+
+  // Advisor Mode: automatically compute Top 3 moves on Your turn
+  useEffect(() => {
+    if (mode !== 'advisor' || state.phase !== 'DRAFTING') {
+      setAdvisorResult(null);
+      return;
+    }
+    if (state.currentPlayer !== humanPlayer) {
+      setAdvisorResult(null);
+      return;
+    }
+
+    let cancelled = false;
+    runSearch(state, 'advisor')
+      .then((res) => {
+        if (!cancelled) setAdvisorResult(res);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      cancelSearch();
+    };
+  }, [mode, state, humanPlayer, runSearch, cancelSearch]);
+
+  const switchMode = (nextMode: AppMode) => {
+    if (nextMode === mode) return;
+    cancelSearch();
+    setSelected(null);
+    setAdvisorResult(null);
+    setMode(nextMode);
+    setStatusLog(
+      nextMode === 'advisor'
+        ? 'Tabletop Advisor: enter factory tiles each round and track both players.'
+        : 'Play vs. AI: select a tile color from a factory or the center pool.'
+    );
+  };
 
   const startNewGame = (newHumanPlayer: 0 | 1 = humanPlayer) => {
     cancelSearch();
     setHumanPlayer(newHumanPlayer);
     setSelected(null);
     setLastAIStats(null);
-    setHistory([createGame(2, randomSeed(), 0)]);
-    setStatusLog(
-      newHumanPlayer === 0
-        ? 'Your turn — pick a color from any factory.'
-        : 'AI goes first...'
-    );
+    setAdvisorResult(null);
+
+    if (mode === 'play') {
+      setPlayHistory([createGame(2, randomSeed(), 0)]);
+      setStatusLog(
+        newHumanPlayer === 0
+          ? 'Your turn — pick a color from any factory.'
+          : 'AI goes first...'
+      );
+    } else {
+      setAdvisorHistory([createEmptyGameState(2, randomSeed(), 0)]);
+      setStatusLog(
+        newHumanPlayer === 0
+          ? 'Advisor ready (You go 1st) — enter Round 1 factory tiles.'
+          : 'Advisor ready (Opponent goes 1st) — enter Round 1 factory tiles.'
+      );
+    }
   };
 
   const handleSelectSource = (source: number, color: TileColor) => {
-    if (!isHumanTurn) return;
+    if (!canInteractMarket) return;
     if (selected?.source === source && selected?.color === color) {
       setSelected(null);
     } else {
@@ -113,36 +211,74 @@ export default function App() {
     }
   };
 
-  const handleSelectTarget = (targetRow: number) => {
-    if (!selected || !isHumanTurn || !legalTargetRows.has(targetRow)) return;
+  const commitMove = (move: Move) => {
+    const autoRefill = mode === 'play';
+    const nextState = applyMove(state, move, autoRefill);
+    const actor =
+      state.currentPlayer === humanPlayer
+        ? 'You'
+        : mode === 'play'
+          ? 'AI'
+          : 'Opponent';
+    const srcLabel =
+      move.source === -1 ? 'Center' : `Factory ${move.source + 1}`;
+    const dstLabel =
+      move.targetRow === -1 ? 'Floor' : `Row ${move.targetRow + 1}`;
 
-    const move = {
+    setHistory((prev) => [...prev, nextState]);
+    setSelected(null);
+    setStatusLog(
+      `${actor} took ${COLOR_NAMES[move.color]} from ${srcLabel} → ${dstLabel}`
+    );
+  };
+
+  const handleSelectTarget = (targetRow: number) => {
+    if (!selected || !canInteractMarket || !legalTargetRows.has(targetRow)) {
+      return;
+    }
+    commitMove({
       source: selected.source,
       color: selected.color,
       targetRow,
-    };
-    const nextState = applyMove(state, move);
-    setHistory((prev) => [...prev, nextState]);
-    setSelected(null);
+    });
+  };
 
-    const srcLabel =
-      move.source === -1 ? 'Center' : `Factory ${move.source + 1}`;
-    const dstLabel = targetRow === -1 ? 'Floor' : `Row ${targetRow + 1}`;
-    setStatusLog(
-      `You took ${COLOR_NAMES[move.color]} from ${srcLabel} → ${dstLabel}`
-    );
+  const handleConfirmFactories = (factories: ColorCounts[]) => {
+    const next = setFactoriesManually(state, factories);
+    setAdvisorHistory((prev) => [...prev, next]);
+    setStatusLog(`Round ${state.round} started.`);
+  };
+
+  const handleRandomFill = () => {
+    const next = refillFactories(state);
+    setAdvisorHistory((prev) => [...prev, next]);
+    setStatusLog(`Round ${state.round} randomly dealt.`);
+  };
+
+  const handleAnalyzeOpponent = () => {
+    if (state.phase !== 'DRAFTING') return;
+    runSearch(state, 'advisor')
+      .then((res) => setAdvisorResult(res))
+      .catch(() => {});
   };
 
   const handleUndo = () => {
     if (history.length <= 1) return;
     cancelSearch();
     setSelected(null);
-    // Step back to the most recent state where it was the human's turn
+    setAdvisorResult(null);
+
+    if (mode === 'advisor') {
+      setAdvisorHistory((prev) => prev.slice(0, -1));
+      setStatusLog('Undid last action.');
+      return;
+    }
+
     let idx = history.length - 2;
     while (idx > 0 && history[idx].currentPlayer !== humanPlayer) {
       idx--;
     }
-    setHistory(history.slice(0, idx + 1));
+    setPlayHistory(history.slice(0, idx + 1));
     setStatusLog('Undid last turn.');
   };
 
@@ -157,25 +293,50 @@ export default function App() {
           <span className="round-pill">Round {state.round}</span>
         </div>
 
+        <div className="mode-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'play'}
+            className={`mode-tab ${mode === 'play' ? 'mode-tab-active' : ''}`}
+            onClick={() => switchMode('play')}
+          >
+            Play vs. AI
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'advisor'}
+            className={`mode-tab ${mode === 'advisor' ? 'mode-tab-active' : ''}`}
+            onClick={() => switchMode('advisor')}
+          >
+            Tabletop Advisor
+          </button>
+        </div>
+
         <div className="controls">
-          <label className="control-group">
-            <span>AI</span>
-            <select
-              value={difficulty}
-              onChange={(e) => setDifficulty(e.target.value as PlayDifficulty)}
-            >
-              <option value="easy">Easy</option>
-              <option value="medium">Medium</option>
-              <option value="hard">Hard</option>
-            </select>
-          </label>
+          {mode === 'play' && (
+            <label className="control-group">
+              <span>AI</span>
+              <select
+                value={difficulty}
+                onChange={(e) =>
+                  setDifficulty(e.target.value as PlayDifficulty)
+                }
+              >
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+            </label>
+          )}
 
           <button
             type="button"
             className="btn-secondary"
             onClick={() => startNewGame(humanPlayer === 0 ? 1 : 0)}
           >
-            Play {humanPlayer === 0 ? '2nd' : '1st'}
+            You: {humanPlayer === 0 ? '1st' : '2nd'}
           </button>
 
           <button
@@ -198,8 +359,10 @@ export default function App() {
       </header>
 
       <div className="status-strip">
-        <span>{isThinking ? 'AI is calculating...' : statusLog}</span>
-        {lastAIStats && (
+        <span>
+          {isThinking && mode === 'play' ? 'AI is calculating...' : statusLog}
+        </span>
+        {mode === 'play' && lastAIStats && (
           <span className="ai-telemetry">
             Depth {lastAIStats.depthReached} ·{' '}
             {lastAIStats.nodesSearched.toLocaleString()} nodes ·{' '}
@@ -216,13 +379,16 @@ export default function App() {
                 ? 'Draw!'
                 : gameResult.winners[0] === humanPlayer
                   ? 'You Win!'
-                  : 'AI Wins!'}
+                  : mode === 'play'
+                    ? 'AI Wins!'
+                    : 'Opponent Wins!'}
             </h2>
             <p>
               You: <strong>{gameResult.scores[humanPlayer]}</strong> (bonus +
-              {calculateEndGameBonus(state.players[humanPlayer].wall)}) · AI:{' '}
-              <strong>{gameResult.scores[aiPlayer]}</strong> (bonus +
-              {calculateEndGameBonus(state.players[aiPlayer].wall)})
+              {calculateEndGameBonus(state.players[humanPlayer].wall)}) ·{' '}
+              {mode === 'play' ? 'AI' : 'Opponent'}:{' '}
+              <strong>{gameResult.scores[oppPlayer]}</strong> (bonus +
+              {calculateEndGameBonus(state.players[oppPlayer].wall)})
             </p>
           </div>
           <button
@@ -235,12 +401,35 @@ export default function App() {
         </div>
       )}
 
-      <Market
-        state={state}
-        selected={selected}
-        canInteract={isHumanTurn}
-        onSelect={handleSelectSource}
-      />
+      {mode === 'advisor' && state.phase === 'AWAITING_REFILL' ? (
+        <FactorySetup
+          key={`setup-r${state.round}-h${history.length}`}
+          state={state}
+          onConfirm={handleConfirmFactories}
+          onRandomFill={handleRandomFill}
+        />
+      ) : (
+        <>
+          {mode === 'advisor' && state.phase === 'DRAFTING' && (
+            <AdvisorPanel
+              isYourTurn={isHumanTurn}
+              isThinking={isThinking}
+              analysis={advisorResult}
+              currentPlayer={state.currentPlayer}
+              humanPlayer={humanPlayer}
+              onApplyMove={commitMove}
+              onRequestAnalysis={handleAnalyzeOpponent}
+            />
+          )}
+
+          <Market
+            state={state}
+            selected={selected}
+            canInteract={canInteractMarket}
+            onSelect={handleSelectSource}
+          />
+        </>
+      )}
 
       <main className="boards-grid">
         <PlayerBoard
@@ -254,15 +443,20 @@ export default function App() {
         />
 
         <PlayerBoard
-          player={state.players[aiPlayer]}
-          label={`AI (${difficulty})`}
+          player={state.players[oppPlayer]}
+          label={mode === 'play' ? `AI (${difficulty})` : 'Opponent'}
           isCurrentTurn={
-            state.phase === 'DRAFTING' && state.currentPlayer === aiPlayer
+            state.phase === 'DRAFTING' && state.currentPlayer === oppPlayer
           }
-          isNextFirst={state.players[aiPlayer].hasFirstPlayerToken}
-          canPlaceHere={false}
-          legalTargetRows={new Set()}
-          onSelectTarget={() => {}}
+          isNextFirst={state.players[oppPlayer].hasFirstPlayerToken}
+          canPlaceHere={
+            mode === 'advisor' &&
+            state.phase === 'DRAFTING' &&
+            state.currentPlayer === oppPlayer &&
+            selected !== null
+          }
+          legalTargetRows={legalTargetRows}
+          onSelectTarget={handleSelectTarget}
         />
       </main>
 

@@ -6,6 +6,7 @@ import {
 } from '../engine/types';
 import { totalInCounts } from '../engine/state';
 import { TILE_VISUALS } from './tileStyles';
+import { FirstPlayerArtwork, TileArtwork } from './TileArtwork';
 
 export interface SelectedSource {
   source: number;
@@ -60,16 +61,17 @@ export function Market({
                       key={`${fIdx}-${tIdx}`}
                       type="button"
                       disabled={!canInteract}
-                      className={`tile-btn ${isSelected ? 'tile-selected' : ''}`}
+                      className={`tile-btn bakelite-tile ${
+                        isSelected ? 'tile-selected' : ''
+                      }`}
                       style={{
-                        backgroundColor: visual.bg,
+                        background: visual.bgGradient,
                         borderColor: visual.border,
-                        color: visual.text,
                       }}
                       title={`${visual.name} (Factory ${fIdx + 1})`}
                       onClick={() => onSelect(fIdx, color)}
                     >
-                      {visual.symbol}
+                      <TileArtwork color={color} />
                     </button>
                   );
                 })}
@@ -81,14 +83,17 @@ export function Market({
 
       <div className="center-pool">
         <div className="center-header">
-          <span>Center Pool</span>
-          {state.centerHasFirstPlayerToken && (
-            <span className="first-player-chip" title="First Player Token (-1)">
-              1
-            </span>
-          )}
+          <span>Center of the Table</span>
         </div>
         <div className="center-tiles">
+          {state.centerHasFirstPlayerToken && (
+            <span
+              className="first-player-tile"
+              title="First Player Token (-1 on Floor)"
+            >
+              <FirstPlayerArtwork />
+            </span>
+          )}
           {centerTiles.length === 0 ? (
             <span className="muted-hint">
               {state.centerHasFirstPlayerToken
@@ -105,16 +110,17 @@ export function Market({
                   key={`c-${idx}`}
                   type="button"
                   disabled={!canInteract}
-                  className={`tile-btn ${isSelected ? 'tile-selected' : ''}`}
+                  className={`tile-btn bakelite-tile ${
+                    isSelected ? 'tile-selected' : ''
+                  }`}
                   style={{
-                    backgroundColor: visual.bg,
+                    background: visual.bgGradient,
                     borderColor: visual.border,
-                    color: visual.text,
                   }}
                   title={`${visual.name} (Center)`}
                   onClick={() => onSelect(-1, color)}
                 >
-                  {visual.symbol}
+                  <TileArtwork color={color} />
                 </button>
               );
             })
