@@ -1,15 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GameState } from '../engine/types';
-import type { AIDifficulty, SearchOptions, SearchResult } from './search';
+import type {
+  AIDifficulty,
+  GameReviewSummary,
+  RecordedTurn,
+  SearchOptions,
+  SearchResult,
+} from './search';
 import type { WorkerRequest, WorkerResponse } from './ai.worker';
 
 export function useAIWorker() {
   const workerRef = useRef<Worker | null>(null);
   const activeIdRef = useRef(0);
-  const pendingRef = useRef<{
+  const pendingSearchRef = useRef<{
     id: number;
     resolve: (res: SearchResult) => void;
     reject: (err: Error) => void;
+  } | null>(null);
+
+  const pendingReviewRef = useRef<{
+    id: number;
+    resolve: (summary: GameReviewSummary) => void;
+    reject: (err: Error) => void;
+    onProgress?: (done: number, total: number) => void;
   } | null>(null);
 
   const [isThinking, setIsThinking] = useState(false);
@@ -20,17 +33,35 @@ export function useAIWorker() {
     });
 
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-      const { id, result, error } = event.data;
-      const pending = pendingRef.current;
-      if (!pending || pending.id !== id) return;
+      const msg = event.data;
 
-      pendingRef.current = null;
-      setIsThinking(false);
+      if (msg.type === 'search') {
+        const pending = pendingSearchRef.current;
+        if (!pending || pending.id !== msg.id) return;
+        pendingSearchRef.current = null;
+        setIsThinking(false);
 
-      if (error) {
-        pending.reject(new Error(error));
-      } else if (result) {
-        pending.resolve(result);
+        if (msg.error) pending.reject(new Error(msg.error));
+        else if (msg.result) pending.resolve(msg.result);
+        return;
+      }
+
+      if (msg.type === 'review-progress') {
+        const pending = pendingReviewRef.current;
+        if (pending && pending.id === msg.id) {
+          pending.onProgress?.(msg.done, msg.total);
+        }
+        return;
+      }
+
+      if (msg.type === 'review') {
+        const pending = pendingReviewRef.current;
+        if (!pending || pending.id !== msg.id) return;
+        pendingReviewRef.current = null;
+        setIsThinking(false);
+
+        if (msg.error) pending.reject(new Error(msg.error));
+        else if (msg.summary) pending.resolve(msg.summary);
       }
     };
 
@@ -39,13 +70,15 @@ export function useAIWorker() {
     return () => {
       worker.terminate();
       workerRef.current = null;
-      pendingRef.current = null;
+      pendingSearchRef.current = null;
+      pendingReviewRef.current = null;
     };
   }, []);
 
   const cancelSearch = useCallback(() => {
     activeIdRef.current += 1;
-    pendingRef.current = null;
+    pendingSearchRef.current = null;
+    pendingReviewRef.current = null;
     setIsThinking(false);
   }, []);
 
@@ -61,15 +94,46 @@ export function useAIWorker() {
           return;
         }
         const id = ++activeIdRef.current;
-        pendingRef.current = { id, resolve, reject };
+        pendingSearchRef.current = { id, resolve, reject };
         setIsThinking(true);
 
-        const req: WorkerRequest = { id, state, difficulty, options };
+        const req: WorkerRequest = {
+          type: 'search',
+          id,
+          state,
+          difficulty,
+          options,
+        };
         workerRef.current.postMessage(req);
       });
     },
     []
   );
 
-  return { runSearch, cancelSearch, isThinking };
+  const runReview = useCallback(
+    (
+      turns: RecordedTurn[],
+      onProgress?: (done: number, total: number) => void
+    ): Promise<GameReviewSummary> => {
+      return new Promise((resolve, reject) => {
+        if (!workerRef.current) {
+          reject(new Error('AI Worker not initialized'));
+          return;
+        }
+        const id = ++activeIdRef.current;
+        pendingReviewRef.current = { id, resolve, reject, onProgress };
+        setIsThinking(true);
+
+        const req: WorkerRequest = {
+          type: 'review',
+          id,
+          turns,
+        };
+        workerRef.current.postMessage(req);
+      });
+    },
+    []
+  );
+
+  return { runSearch, runReview, cancelSearch, isThinking };
 }

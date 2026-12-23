@@ -18,7 +18,13 @@ import {
   setFactoriesManually,
 } from './engine/rules';
 import { computeRoundRecap, type RoundRecap } from './engine/recap';
-import type { AIDifficulty, SearchResult } from './ai/search';
+import type {
+  AIDifficulty,
+  GameReviewSummary,
+  RecordedTurn,
+  ReviewedMove,
+  SearchResult,
+} from './ai/search';
 import { useAIWorker } from './ai/useAIWorker';
 import { Market, type SelectedSource } from './components/Market';
 import {
@@ -28,6 +34,7 @@ import {
 import { FactorySetup } from './components/FactorySetup';
 import { AdvisorPanel } from './components/AdvisorPanel';
 import { RoundRecapModal } from './components/RoundRecapModal';
+import { GameReviewModal } from './components/GameReviewModal';
 import { TILE_VISUALS } from './components/tileStyles';
 import './App.css';
 
@@ -55,6 +62,12 @@ function loadAdvisorHistory(): GameState[] {
   return [createEmptyGameState(2, randomSeed(), 0)];
 }
 
+function formatMoveShort(move: Move): string {
+  const src = move.source === -1 ? 'Center' : `F${move.source + 1}`;
+  const dst = move.targetRow === -1 ? 'Floor' : `Row ${move.targetRow + 1}`;
+  return `${src} ${COLOR_NAMES[move.color]} → ${dst}`;
+}
+
 export default function App() {
   const [mode, setMode] = useState<AppMode>('play');
   const [difficulty, setDifficulty] = useState<PlayDifficulty>('medium');
@@ -63,6 +76,7 @@ export default function App() {
   const [playHistory, setPlayHistory] = useState<GameState[]>(() => [
     createGame(2, randomSeed(), 0),
   ]);
+  const [playTurns, setPlayTurns] = useState<RecordedTurn[]>([]);
   const [advisorHistory, setAdvisorHistory] = useState<GameState[]>(() =>
     loadAdvisorHistory()
   );
@@ -74,23 +88,39 @@ export default function App() {
   const [roundRecap, setRoundRecap] = useState<RoundRecap | null>(null);
   const [lastAIStats, setLastAIStats] = useState<SearchResult | null>(null);
   const [advisorResult, setAdvisorResult] = useState<SearchResult | null>(null);
+
+  // Post-Game Review state
+  const [showReviewModal, setShowReviewModal] = useState(false);
+  const [reviewSummary, setReviewSummary] = useState<GameReviewSummary | null>(
+    null
+  );
+  const [reviewProgress, setReviewProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [inspectedMove, setInspectedMove] = useState<ReviewedMove | null>(null);
+
   const [statusLog, setStatusLog] = useState<string>(
     'Select a tile color from a factory or the center pool.'
   );
 
-  const { runSearch, cancelSearch, isThinking } = useAIWorker();
+  const { runSearch, runReview, cancelSearch, isThinking } = useAIWorker();
 
   const history = mode === 'play' ? playHistory : advisorHistory;
   const setHistory = mode === 'play' ? setPlayHistory : setAdvisorHistory;
-  const state = history[history.length - 1];
+  const liveState = history[history.length - 1];
+  const state = inspectedMove ? inspectedMove.stateBefore : liveState;
 
   const oppPlayer = 1 - humanPlayer;
   const isHumanTurn =
-    state.phase === 'DRAFTING' && state.currentPlayer === humanPlayer;
+    !inspectedMove &&
+    state.phase === 'DRAFTING' &&
+    state.currentPlayer === humanPlayer;
   const canInteractMarket =
-    state.phase === 'DRAFTING' && (mode === 'advisor' || isHumanTurn);
+    !inspectedMove &&
+    state.phase === 'DRAFTING' &&
+    (mode === 'advisor' || isHumanTurn);
 
-  // Persist advisor session automatically
   useEffect(() => {
     try {
       window.localStorage.setItem(
@@ -116,7 +146,7 @@ export default function App() {
   }, [legalMoves, selected, canInteractMarket]);
 
   const selectedDraft = useMemo<SelectedDraftInfo | null>(() => {
-    if (!selected || state.phase !== 'DRAFTING') return null;
+    if (!selected || state.phase !== 'DRAFTING' || inspectedMove) return null;
     const count =
       selected.source === -1
         ? state.center[selected.color]
@@ -128,14 +158,15 @@ export default function App() {
       takesFirstPlayer:
         selected.source === -1 && state.centerHasFirstPlayerToken,
     };
-  }, [selected, state]);
+  }, [selected, state, inspectedMove]);
 
   // Play vs AI: automatically execute AI turn in Web Worker
   useEffect(() => {
     if (
       mode !== 'play' ||
-      state.phase !== 'DRAFTING' ||
-      state.currentPlayer !== oppPlayer ||
+      inspectedMove !== null ||
+      liveState.phase !== 'DRAFTING' ||
+      liveState.currentPlayer !== oppPlayer ||
       roundRecap !== null
     ) {
       return;
@@ -143,7 +174,7 @@ export default function App() {
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      runSearch(state, difficulty)
+      runSearch(liveState, difficulty)
         .then((res) => {
           if (cancelled) return;
           setLastAIStats(res);
@@ -155,10 +186,23 @@ export default function App() {
             `AI (${difficulty}) took ${COLOR_NAMES[color]} from ${srcLabel} → ${dstLabel}`
           );
 
-          const nextState = applyMove(state, res.bestMove);
-          if (nextState.round > state.round || nextState.phase === 'GAME_OVER') {
-            setRoundRecap(computeRoundRecap(state, res.bestMove));
+          const nextState = applyMove(liveState, res.bestMove);
+          if (
+            nextState.round > liveState.round ||
+            nextState.phase === 'GAME_OVER'
+          ) {
+            setRoundRecap(computeRoundRecap(liveState, res.bestMove));
           }
+          setPlayTurns((prev) => [
+            ...prev,
+            {
+              turnNumber: prev.length + 1,
+              round: liveState.round,
+              player: oppPlayer,
+              stateBefore: liveState,
+              move: res.bestMove,
+            },
+          ]);
           setPlayHistory((prev) => [...prev, nextState]);
         })
         .catch(() => {});
@@ -169,23 +213,32 @@ export default function App() {
       window.clearTimeout(timer);
       cancelSearch();
     };
-  }, [mode, state, oppPlayer, difficulty, roundRecap, runSearch, cancelSearch]);
+  }, [
+    mode,
+    liveState,
+    oppPlayer,
+    difficulty,
+    roundRecap,
+    inspectedMove,
+    runSearch,
+    cancelSearch,
+  ]);
 
   // Advisor Mode: automatically compute Top 3 moves on Your turn
   useEffect(() => {
-    if (mode !== 'advisor' || state.phase !== 'DRAFTING') {
+    if (mode !== 'advisor' || liveState.phase !== 'DRAFTING') {
       setAdvisorResult(null);
       setHoveredAdvisorMove(null);
       return;
     }
-    if (state.currentPlayer !== humanPlayer) {
+    if (liveState.currentPlayer !== humanPlayer) {
       setAdvisorResult(null);
       setHoveredAdvisorMove(null);
       return;
     }
 
     let cancelled = false;
-    runSearch(state, 'advisor')
+    runSearch(liveState, 'advisor')
       .then((res) => {
         if (!cancelled) setAdvisorResult(res);
       })
@@ -195,7 +248,7 @@ export default function App() {
       cancelled = true;
       cancelSearch();
     };
-  }, [mode, state, humanPlayer, runSearch, cancelSearch]);
+  }, [mode, liveState, humanPlayer, runSearch, cancelSearch]);
 
   const switchMode = (nextMode: AppMode) => {
     if (nextMode === mode) return;
@@ -204,6 +257,8 @@ export default function App() {
     setHoveredAdvisorMove(null);
     setRoundRecap(null);
     setAdvisorResult(null);
+    setShowReviewModal(false);
+    setInspectedMove(null);
     setMode(nextMode);
     setStatusLog(
       nextMode === 'advisor'
@@ -220,9 +275,14 @@ export default function App() {
     setRoundRecap(null);
     setLastAIStats(null);
     setAdvisorResult(null);
+    setShowReviewModal(false);
+    setReviewSummary(null);
+    setReviewProgress(null);
+    setInspectedMove(null);
 
     if (mode === 'play') {
       setPlayHistory([createGame(2, randomSeed(), 0)]);
+      setPlayTurns([]);
       setStatusLog(
         newHumanPlayer === 0
           ? 'Your turn — pick a color from any factory.'
@@ -249,14 +309,14 @@ export default function App() {
 
   const commitMove = (move: Move) => {
     const autoRefill = mode === 'play';
-    const nextState = applyMove(state, move, autoRefill);
+    const nextState = applyMove(liveState, move, autoRefill);
 
-    if (nextState.round > state.round || nextState.phase === 'GAME_OVER') {
-      setRoundRecap(computeRoundRecap(state, move));
+    if (nextState.round > liveState.round || nextState.phase === 'GAME_OVER') {
+      setRoundRecap(computeRoundRecap(liveState, move));
     }
 
     const actor =
-      state.currentPlayer === humanPlayer
+      liveState.currentPlayer === humanPlayer
         ? 'You'
         : mode === 'play'
           ? 'AI'
@@ -265,6 +325,19 @@ export default function App() {
       move.source === -1 ? 'Center' : `Factory ${move.source + 1}`;
     const dstLabel =
       move.targetRow === -1 ? 'Floor' : `Row ${move.targetRow + 1}`;
+
+    if (mode === 'play') {
+      setPlayTurns((prev) => [
+        ...prev,
+        {
+          turnNumber: prev.length + 1,
+          round: liveState.round,
+          player: liveState.currentPlayer,
+          stateBefore: liveState,
+          move,
+        },
+      ]);
+    }
 
     setHistory((prev) => [...prev, nextState]);
     setSelected(null);
@@ -286,31 +359,48 @@ export default function App() {
   };
 
   const handleConfirmFactories = (factories: ColorCounts[]) => {
-    const next = setFactoriesManually(state, factories);
+    const next = setFactoriesManually(liveState, factories);
     setAdvisorHistory((prev) => [...prev, next]);
-    setStatusLog(`Round ${state.round} started.`);
+    setStatusLog(`Round ${liveState.round} started.`);
   };
 
   const handleRandomFill = () => {
-    const next = refillFactories(state);
+    const next = refillFactories(liveState);
     setAdvisorHistory((prev) => [...prev, next]);
-    setStatusLog(`Round ${state.round} randomly dealt.`);
+    setStatusLog(`Round ${liveState.round} randomly dealt.`);
   };
 
   const handleAnalyzeOpponent = () => {
-    if (state.phase !== 'DRAFTING') return;
-    runSearch(state, 'advisor')
+    if (liveState.phase !== 'DRAFTING') return;
+    runSearch(liveState, 'advisor')
       .then((res) => setAdvisorResult(res))
       .catch(() => {});
   };
 
+  const handleOpenReview = () => {
+    setShowReviewModal(true);
+    setInspectedMove(null);
+    if (reviewSummary) return;
+
+    const humanTurns = playTurns.filter((t) => t.player === humanPlayer);
+    setReviewProgress({ done: 0, total: humanTurns.length });
+    runReview(humanTurns, (done, total) => {
+      setReviewProgress({ done, total });
+    })
+      .then((summary) => {
+        setReviewSummary(summary);
+      })
+      .catch(() => {});
+  };
+
   const handleUndo = () => {
-    if (history.length <= 1) return;
+    if (history.length <= 1 || inspectedMove) return;
     cancelSearch();
     setSelected(null);
     setHoveredAdvisorMove(null);
     setRoundRecap(null);
     setAdvisorResult(null);
+    setReviewSummary(null);
 
     if (mode === 'advisor') {
       setAdvisorHistory((prev) => prev.slice(0, -1));
@@ -323,15 +413,22 @@ export default function App() {
       idx--;
     }
     setPlayHistory(history.slice(0, idx + 1));
+    setPlayTurns((prev) => prev.slice(0, idx));
     setStatusLog('Undid last turn.');
   };
 
   const gameResult =
-    state.phase === 'GAME_OVER' ? getGameResult(state) : null;
+    !inspectedMove && liveState.phase === 'GAME_OVER'
+      ? getGameResult(liveState)
+      : null;
 
   const oppLabel = mode === 'play' ? `AI (${difficulty})` : 'Opponent';
   const recapLabels: [string, string] =
     humanPlayer === 0 ? ['You', oppLabel] : [oppLabel, 'You'];
+
+  const activeHighlightMove = inspectedMove
+    ? inspectedMove.bestMove
+    : hoveredAdvisorMove;
 
   return (
     <div className="app-shell">
@@ -390,7 +487,7 @@ export default function App() {
           <button
             type="button"
             className="btn-secondary"
-            disabled={history.length <= 1}
+            disabled={history.length <= 1 || inspectedMove !== null}
             onClick={handleUndo}
           >
             Undo
@@ -406,6 +503,32 @@ export default function App() {
         </div>
       </header>
 
+      {inspectedMove && (
+        <div className="inspect-banner">
+          <div>
+            <strong>
+              Inspecting Round {inspectedMove.round}, Turn{' '}
+              {inspectedMove.turnNumber} ({inspectedMove.grade})
+            </strong>
+            <span>
+              {' '}
+              — Played: {formatMoveShort(inspectedMove.playedMove)} · Highlighted
+              Best: {formatMoveShort(inspectedMove.bestMove)}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              setInspectedMove(null);
+              setShowReviewModal(true);
+            }}
+          >
+            Back to Review
+          </button>
+        </div>
+      )}
+
       <div className="status-strip">
         <span>
           {isThinking && mode === 'play' ? 'AI is calculating...' : statusLog}
@@ -414,6 +537,7 @@ export default function App() {
           <span className="ai-telemetry">
             Depth {lastAIStats.depthReached} ·{' '}
             {lastAIStats.nodesSearched.toLocaleString()} nodes ·{' '}
+            {lastAIStats.ttHits.toLocaleString()} TT hits ·{' '}
             {lastAIStats.elapsedMs} ms
           </span>
         )}
@@ -433,19 +557,29 @@ export default function App() {
             </h2>
             <p>
               You: <strong>{gameResult.scores[humanPlayer]}</strong> (bonus +
-              {calculateEndGameBonus(state.players[humanPlayer].wall)}) ·{' '}
-              {oppLabel}:{' '}
-              <strong>{gameResult.scores[oppPlayer]}</strong> (bonus +
-              {calculateEndGameBonus(state.players[oppPlayer].wall)})
+              {calculateEndGameBonus(liveState.players[humanPlayer].wall)}) ·{' '}
+              {oppLabel}: <strong>{gameResult.scores[oppPlayer]}</strong> (bonus
+              +{calculateEndGameBonus(liveState.players[oppPlayer].wall)})
             </p>
           </div>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => startNewGame(humanPlayer)}
-          >
-            Play Again
-          </button>
+          <div className="game-over-actions">
+            {mode === 'play' && playTurns.length > 0 && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleOpenReview}
+              >
+                Review Game
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => startNewGame(humanPlayer)}
+            >
+              Play Again
+            </button>
+          </div>
         </div>
       )}
 
@@ -474,7 +608,7 @@ export default function App() {
           <Market
             state={state}
             selected={selected}
-            highlightedMove={hoveredAdvisorMove}
+            highlightedMove={activeHighlightMove}
             canInteract={canInteractMarket}
             onSelect={handleSelectSource}
           />
@@ -485,14 +619,16 @@ export default function App() {
         <PlayerBoard
           player={state.players[humanPlayer]}
           label="You"
-          isCurrentTurn={isHumanTurn}
+          isCurrentTurn={
+            inspectedMove !== null || isHumanTurn
+          }
           isNextFirst={state.players[humanPlayer].hasFirstPlayerToken}
           canPlaceHere={isHumanTurn && selected !== null}
           selectedDraft={isHumanTurn ? selectedDraft : null}
           legalTargetRows={legalTargetRows}
           highlightedTargetRow={
-            isHumanTurn && hoveredAdvisorMove
-              ? hoveredAdvisorMove.targetRow
+            (inspectedMove !== null || isHumanTurn) && activeHighlightMove
+              ? activeHighlightMove.targetRow
               : null
           }
           onSelectTarget={handleSelectTarget}
@@ -502,22 +638,28 @@ export default function App() {
           player={state.players[oppPlayer]}
           label={oppLabel}
           isCurrentTurn={
-            state.phase === 'DRAFTING' && state.currentPlayer === oppPlayer
+            !inspectedMove &&
+            state.phase === 'DRAFTING' &&
+            state.currentPlayer === oppPlayer
           }
           isNextFirst={state.players[oppPlayer].hasFirstPlayerToken}
           canPlaceHere={
+            !inspectedMove &&
             mode === 'advisor' &&
             state.phase === 'DRAFTING' &&
             state.currentPlayer === oppPlayer &&
             selected !== null
           }
           selectedDraft={
-            mode === 'advisor' && state.currentPlayer === oppPlayer
+            !inspectedMove &&
+            mode === 'advisor' &&
+            state.currentPlayer === oppPlayer
               ? selectedDraft
               : null
           }
           legalTargetRows={legalTargetRows}
           highlightedTargetRow={
+            !inspectedMove &&
             mode === 'advisor' &&
             state.currentPlayer === oppPlayer &&
             hoveredAdvisorMove
@@ -554,6 +696,18 @@ export default function App() {
           recap={roundRecap}
           labels={recapLabels}
           onClose={() => setRoundRecap(null)}
+        />
+      )}
+
+      {showReviewModal && (
+        <GameReviewModal
+          summary={reviewSummary}
+          progress={reviewProgress}
+          onInspectMove={(item) => {
+            setShowReviewModal(false);
+            setInspectedMove(item);
+          }}
+          onClose={() => setShowReviewModal(false)}
         />
       )}
     </div>

@@ -1,38 +1,99 @@
+/// <reference lib="webworker" />
+
 import type { GameState } from '../engine/types';
 import {
   analyzePosition,
+  buildReviewSummary,
   DIFFICULTY_PRESETS,
+  reviewSingleTurn,
   type AIDifficulty,
+  type GameReviewSummary,
+  type RecordedTurn,
+  type ReviewedMove,
   type SearchOptions,
   type SearchResult,
 } from './search';
 
-export interface WorkerRequest {
-  id: number;
-  state: GameState;
-  difficulty?: AIDifficulty;
-  options?: SearchOptions;
-}
+export type WorkerRequest =
+  | {
+      type: 'search';
+      id: number;
+      state: GameState;
+      difficulty?: AIDifficulty;
+      options?: SearchOptions;
+    }
+  | {
+      type: 'review';
+      id: number;
+      turns: RecordedTurn[];
+    };
 
-export interface WorkerResponse {
-  id: number;
-  result?: SearchResult;
-  error?: string;
-}
+export type WorkerResponse =
+  | {
+      type: 'search';
+      id: number;
+      result?: SearchResult;
+      error?: string;
+    }
+  | {
+      type: 'review-progress';
+      id: number;
+      done: number;
+      total: number;
+    }
+  | {
+      type: 'review';
+      id: number;
+      summary?: GameReviewSummary;
+      error?: string;
+    };
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
-  const { id, state, difficulty, options } = event.data;
-  try {
-    const searchOptions =
-      options ?? DIFFICULTY_PRESETS[difficulty ?? 'hard'];
-    const result = analyzePosition(state, searchOptions);
-    const response: WorkerResponse = { id, result };
-    self.postMessage(response);
-  } catch (err) {
-    const response: WorkerResponse = {
-      id,
-      error: err instanceof Error ? err.message : 'Unknown worker error',
-    };
-    self.postMessage(response);
+  const msg = event.data;
+
+  if (msg.type === 'search') {
+    try {
+      const searchOptions =
+        msg.options ?? DIFFICULTY_PRESETS[msg.difficulty ?? 'hard'];
+      const result = analyzePosition(msg.state, searchOptions);
+      self.postMessage({ type: 'search', id: msg.id, result } satisfies WorkerResponse);
+    } catch (err) {
+      self.postMessage({
+        type: 'search',
+        id: msg.id,
+        error: err instanceof Error ? err.message : 'Unknown worker error',
+      } satisfies WorkerResponse);
+    }
+    return;
+  }
+
+  if (msg.type === 'review') {
+    try {
+      const reviewed: ReviewedMove[] = [];
+      const total = msg.turns.length;
+
+      for (let i = 0; i < total; i++) {
+        reviewed.push(reviewSingleTurn(msg.turns[i], 90));
+        self.postMessage({
+          type: 'review-progress',
+          id: msg.id,
+          done: i + 1,
+          total,
+        } satisfies WorkerResponse);
+      }
+
+      const summary = buildReviewSummary(reviewed);
+      self.postMessage({
+        type: 'review',
+        id: msg.id,
+        summary,
+      } satisfies WorkerResponse);
+    } catch (err) {
+      self.postMessage({
+        type: 'review',
+        id: msg.id,
+        error: err instanceof Error ? err.message : 'Review error',
+      } satisfies WorkerResponse);
+    }
   }
 };

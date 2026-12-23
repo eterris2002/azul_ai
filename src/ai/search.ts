@@ -1,6 +1,7 @@
 import { type GameState, type Move } from '../engine/types';
 import { applyMove, getLegalMoves } from '../engine/rules';
 import { evaluateState } from './evaluate';
+import { computeZobristHash } from './zobrist';
 
 export type AIDifficulty = 'easy' | 'medium' | 'hard' | 'advisor';
 
@@ -23,7 +24,37 @@ export interface SearchResult {
   topMoves: ScoredMove[];
   depthReached: number;
   nodesSearched: number;
+  ttHits: number;
   elapsedMs: number;
+}
+
+export type MoveGrade = 'Best' | 'Good' | 'Inaccuracy' | 'Mistake' | 'Blunder';
+
+export interface RecordedTurn {
+  turnNumber: number;
+  round: number;
+  player: number;
+  stateBefore: GameState;
+  move: Move;
+}
+
+export interface ReviewedMove {
+  turnNumber: number;
+  round: number;
+  stateBefore: GameState;
+  playedMove: Move;
+  bestMove: Move;
+  playedScore: number;
+  bestScore: number;
+  evalLoss: number;
+  grade: MoveGrade;
+}
+
+export interface GameReviewSummary {
+  moves: ReviewedMove[];
+  averageLoss: number;
+  counts: Record<MoveGrade, number>;
+  topBlunders: ReviewedMove[];
 }
 
 export const DIFFICULTY_PRESETS: Record<AIDifficulty, SearchOptions> = {
@@ -34,11 +65,38 @@ export const DIFFICULTY_PRESETS: Record<AIDifficulty, SearchOptions> = {
 };
 
 const INF = 1_000_000;
+const MAX_TT_ENTRIES = 120_000;
+
+const TTFlag = {
+  EXACT: 0,
+  LOWER: 1,
+  UPPER: 2,
+} as const;
+
+type TTFlag = (typeof TTFlag)[keyof typeof TTFlag];
+
+interface TTEntry {
+  depth: number;
+  score: number;
+  flag: TTFlag;
+  bestMove?: Move;
+}
 
 interface SearchContext {
   deadline: number;
   nodes: number;
+  ttHits: number;
   timedOut: boolean;
+  tt: Map<number, TTEntry>;
+}
+
+export function movesEqual(a?: Move, b?: Move): boolean {
+  if (!a || !b) return false;
+  return (
+    a.source === b.source &&
+    a.color === b.color &&
+    a.targetRow === b.targetRow
+  );
 }
 
 /** Fast heuristic move ordering to maximize alpha-beta cutoffs */
@@ -47,7 +105,6 @@ function scoreMoveForOrdering(state: GameState, move: Move): number {
   const counts = move.source === -1 ? state.center : state.factories[move.source];
   const taken = counts[move.color];
 
-  // Dumping straight to floor is almost always the worst option -> search last
   if (move.targetRow === -1) {
     return -100 - taken * 10;
   }
@@ -69,15 +126,10 @@ function scoreMoveForOrdering(state: GameState, move: Move): number {
   return priority;
 }
 
-function orderMoves(state: GameState, moves: Move[], pvMove?: Move): Move[] {
+function orderMoves(state: GameState, moves: Move[], preferredMove?: Move): Move[] {
   const scored = moves.map((move) => {
     let score = scoreMoveForOrdering(state, move);
-    if (
-      pvMove &&
-      move.source === pvMove.source &&
-      move.color === pvMove.color &&
-      move.targetRow === pvMove.targetRow
-    ) {
+    if (movesEqual(move, preferredMove)) {
       score += 10_000;
     }
     return { move, score };
@@ -102,7 +154,6 @@ function negamax(
 ): NegamaxNode {
   ctx.nodes++;
 
-  // Check time budget periodically to avoid Date.now() overhead on every node
   if ((ctx.nodes & 511) === 0 && performance.now() >= ctx.deadline) {
     ctx.timedOut = true;
     return { score: evaluateState(state, playerToMove), pv: [] };
@@ -112,22 +163,50 @@ function negamax(
     return { score: evaluateState(state, playerToMove), pv: [] };
   }
 
-  const moves = orderMoves(state, getLegalMoves(state));
+  const origAlpha = alpha;
+  let localAlpha = alpha;
+  let localBeta = beta;
+
+  const hash = computeZobristHash(state);
+  const ttEntry = ctx.tt.get(hash);
+
+  if (ttEntry && ttEntry.depth >= depth) {
+    if (ttEntry.flag === TTFlag.EXACT) {
+      ctx.ttHits++;
+      return {
+        score: ttEntry.score,
+        pv: ttEntry.bestMove ? [ttEntry.bestMove] : [],
+      };
+    } else if (ttEntry.flag === TTFlag.LOWER) {
+      if (ttEntry.score > localAlpha) localAlpha = ttEntry.score;
+    } else if (ttEntry.flag === TTFlag.UPPER) {
+      if (ttEntry.score < localBeta) localBeta = ttEntry.score;
+    }
+
+    if (localAlpha >= localBeta) {
+      ctx.ttHits++;
+      return {
+        score: ttEntry.score,
+        pv: ttEntry.bestMove ? [ttEntry.bestMove] : [],
+      };
+    }
+  }
+
+  const moves = orderMoves(state, getLegalMoves(state), ttEntry?.bestMove);
   if (moves.length === 0) {
     return { score: evaluateState(state, playerToMove), pv: [] };
   }
 
   let bestScore = -INF;
   let bestPv: Move[] = [];
-  let localAlpha = alpha;
+  let bestMove: Move | undefined;
 
   for (const move of moves) {
-    // autoRefill = false pauses at AWAITING_REFILL so search stops cleanly at round end
     const child = applyMove(state, move, false);
     const res = negamax(
       child,
       depth - 1,
-      -beta,
+      -localBeta,
       -localAlpha,
       1 - playerToMove,
       ctx
@@ -140,22 +219,38 @@ function negamax(
     const score = -res.score;
     if (score > bestScore) {
       bestScore = score;
+      bestMove = move;
       bestPv = [move, ...res.pv];
     }
     if (score > localAlpha) {
       localAlpha = score;
     }
-    if (localAlpha >= beta) {
+    if (localAlpha >= localBeta) {
       break;
     }
+  }
+
+  // Store completed node in Transposition Table
+  if (!ctx.timedOut) {
+    let flag: TTFlag = TTFlag.EXACT;
+    if (bestScore <= origAlpha) {
+      flag = TTFlag.UPPER;
+    } else if (bestScore >= beta) {
+      flag = TTFlag.LOWER;
+    }
+
+    if (ctx.tt.size >= MAX_TT_ENTRIES && !ctx.tt.has(hash)) {
+      ctx.tt.clear();
+    }
+    ctx.tt.set(hash, { depth, score: bestScore, flag, bestMove });
   }
 
   return { score: bestScore, pv: bestPv };
 }
 
 /**
- * Runs Iterative Deepening Alpha-Beta search and returns the top K ranked moves
- * with their predicted Principal Variations.
+ * Runs Iterative Deepening Alpha-Beta search with Zobrist Transposition Table
+ * and returns the top K ranked moves with their Principal Variations.
  */
 export function analyzePosition(
   state: GameState,
@@ -173,7 +268,9 @@ export function analyzePosition(
   const ctx: SearchContext = {
     deadline: startTime + options.timeLimitMs,
     nodes: 0,
+    ttHits: 0,
     timedOut: false,
+    tt: new Map<number, TTEntry>(),
   };
 
   let bestIterationMoves: ScoredMove[] = [];
@@ -190,7 +287,6 @@ export function analyzePosition(
     let completedFullDepth = true;
 
     for (const move of orderedRoot) {
-      // Root cutoff is the K-th best score so all top-K moves get exact scores
       const rootAlpha =
         currentTop.length < topK ? -INF : currentTop[topK - 1].score;
 
@@ -223,12 +319,10 @@ export function analyzePosition(
       bestIterationMoves = currentTop;
       depthReached = depth;
 
-      // Early exit if a forced game-over win was found
       if (bestIterationMoves[0].score >= 9000) {
         break;
       }
     } else if (bestIterationMoves.length === 0 && currentTop.length > 0) {
-      // Fallback if depth 1 somehow timed out
       bestIterationMoves = currentTop;
       depthReached = depth;
       break;
@@ -241,7 +335,7 @@ export function analyzePosition(
     }
   }
 
-  // Optional jitter for Easy AI so it feels human and varied
+  // Optional jitter for Easy AI
   if (options.noise && options.noise > 0 && bestIterationMoves.length === 1) {
     const noisyScores = legalMoves.map((move) => {
       const child = applyMove(state, move, false);
@@ -258,14 +352,100 @@ export function analyzePosition(
     topMoves: bestIterationMoves,
     depthReached,
     nodesSearched: ctx.nodes,
+    ttHits: ctx.ttHits,
     elapsedMs: Math.round(performance.now() - startTime),
   };
 }
 
-/** Convenience wrapper for picking a single move at a preset difficulty */
 export function chooseMove(
   state: GameState,
   difficulty: AIDifficulty = 'hard'
 ): SearchResult {
   return analyzePosition(state, DIFFICULTY_PRESETS[difficulty]);
+}
+
+function clampEvalForLoss(score: number): number {
+  if (score >= 9000) return 30;
+  if (score <= -9000) return -30;
+  return Math.max(-30, Math.min(30, score));
+}
+
+export function classifyEvalLoss(loss: number): MoveGrade {
+  if (loss < 0.6) return 'Best';
+  if (loss < 2.2) return 'Good';
+  if (loss < 4.5) return 'Inaccuracy';
+  if (loss < 8.0) return 'Mistake';
+  return 'Blunder';
+}
+
+/** Evaluates a single human move against the AI's optimal move */
+export function reviewSingleTurn(
+  turn: RecordedTurn,
+  timeLimitMs = 90
+): ReviewedMove {
+  const bestRes = analyzePosition(turn.stateBefore, {
+    maxDepth: 10,
+    timeLimitMs,
+    topK: 1,
+  });
+
+  const bestMove = bestRes.bestMove;
+  const bestScore = bestRes.topMoves[0].score;
+  let playedScore = bestScore;
+
+  if (!movesEqual(turn.move, bestMove)) {
+    const afterPlayed = applyMove(turn.stateBefore, turn.move, false);
+    if (afterPlayed.phase !== 'DRAFTING') {
+      playedScore = evaluateState(afterPlayed, turn.player);
+    } else {
+      const replyDepth = Math.max(1, bestRes.depthReached - 1);
+      const oppRes = analyzePosition(afterPlayed, {
+        maxDepth: replyDepth,
+        timeLimitMs: Math.max(40, Math.round(timeLimitMs * 0.65)),
+        topK: 1,
+      });
+      playedScore = -oppRes.topMoves[0].score;
+    }
+  }
+
+  const evalLoss = Math.max(
+    0,
+    clampEvalForLoss(bestScore) - clampEvalForLoss(playedScore)
+  );
+
+  return {
+    turnNumber: turn.turnNumber,
+    round: turn.round,
+    stateBefore: turn.stateBefore,
+    playedMove: turn.move,
+    bestMove,
+    playedScore,
+    bestScore,
+    evalLoss,
+    grade: classifyEvalLoss(evalLoss),
+  };
+}
+
+export function buildReviewSummary(moves: ReviewedMove[]): GameReviewSummary {
+  const counts: Record<MoveGrade, number> = {
+    Best: 0,
+    Good: 0,
+    Inaccuracy: 0,
+    Mistake: 0,
+    Blunder: 0,
+  };
+
+  let totalLoss = 0;
+  for (const m of moves) {
+    counts[m.grade] += 1;
+    totalLoss += m.evalLoss;
+  }
+
+  const averageLoss = moves.length > 0 ? totalLoss / moves.length : 0;
+  const topBlunders = [...moves]
+    .filter((m) => m.evalLoss >= 2.2)
+    .sort((a, b) => b.evalLoss - a.evalLoss)
+    .slice(0, 3);
+
+  return { moves, averageLoss, counts, topBlunders };
 }
